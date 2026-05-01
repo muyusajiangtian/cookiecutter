@@ -41,7 +41,8 @@ def cookiecutter(
     skip_if_file_exists: bool = False,
     accept_hooks: bool = True,
     keep_project_on_failure: bool = False,
-) -> str:
+    preview: bool = False,
+) -> str | list[str]:
     """
     Run Cookiecutter just as if using it from the command line.
 
@@ -68,6 +69,8 @@ def cookiecutter(
     :param accept_hooks: Accept pre and post hooks if set to `True`.
     :param keep_project_on_failure: If `True` keep generated project directory even when
         generation fails
+    :param preview: If `True`, only preview files to be created without writing them.
+        Returns list of file paths with existence status.
     """
     if replay and ((no_input is not False) or (extra_context is not None)):
         err_msg = (
@@ -178,7 +181,8 @@ def cookiecutter(
     # include checkout details in the context dict
     context['cookiecutter']['_checkout'] = checkout
 
-    dump(config_dict['replay_dir'], template_name, context)
+    if not preview:
+        dump(config_dict['replay_dir'], template_name, context)
 
     # Create project from local context and project template.
     with import_patch:
@@ -188,8 +192,9 @@ def cookiecutter(
             overwrite_if_exists=overwrite_if_exists,
             skip_if_file_exists=skip_if_file_exists,
             output_dir=output_dir,
-            accept_hooks=accept_hooks,
+            accept_hooks=accept_hooks if not preview else False,
             keep_project_on_failure=keep_project_on_failure,
+            preview=preview,
         )
 
     # Cleanup (if required)

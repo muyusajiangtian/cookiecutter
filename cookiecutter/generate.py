@@ -178,7 +178,8 @@ def generate_file(
     context: dict[str, Any],
     env: Environment,
     skip_if_file_exists: bool = False,
-) -> None:
+    preview: bool = False,
+) -> str | None:
     """Render filename of infile as name of outfile, handle infile correctly.
 
     Dealing with infile appropriately:
@@ -198,6 +199,8 @@ def generate_file(
         template dir.
     :param context: Dict for populating the cookiecutter's variables.
     :param env: Jinja2 template execution environment.
+    :param preview: If True, only return the output file path without writing.
+    :return: The output file path if preview is True, None otherwise.
     """
     logger.debug('Processing file %s', infile)
 
@@ -208,11 +211,15 @@ def generate_file(
     file_name_is_empty = os.path.isdir(outfile)
     if file_name_is_empty:
         logger.debug('The resulting file name is empty: %s', outfile)
-        return
+        return None
 
     if skip_if_file_exists and os.path.exists(outfile):
         logger.debug('The resulting file already exists: %s', outfile)
-        return
+        return None
+
+    if preview:
+        logger.debug('Preview: File would be created at %s', outfile)
+        return outfile
 
     logger.debug('Created file at %s', outfile)
 
@@ -222,7 +229,7 @@ def generate_file(
         logger.debug('Copying binary %s to %s without rendering', infile, outfile)
         shutil.copyfile(infile, outfile)
         shutil.copymode(infile, outfile)
-        return
+        return None
 
     # Force fwd slashes on Windows for get_template
     # This is a by-design Jinja issue
@@ -258,6 +265,7 @@ def generate_file(
 
     # Apply file permissions to output file
     shutil.copymode(infile, outfile)
+    return None
 
 
 def render_and_create_dir(
@@ -266,6 +274,7 @@ def render_and_create_dir(
     output_dir: Path | str,
     environment: Environment,
     overwrite_if_exists: bool = False,
+    preview: bool = False,
 ) -> tuple[Path, bool]:
     """Render name of a directory, create the directory, return its path."""
     if not dirname or dirname == "":
@@ -282,6 +291,9 @@ def render_and_create_dir(
     )
 
     output_dir_exists = dir_to_create.exists()
+
+    if preview:
+        return dir_to_create, not output_dir_exists
 
     if output_dir_exists:
         if overwrite_if_exists:
@@ -324,6 +336,26 @@ def _run_hook_from_repo_dir(
     )
 
 
+def _collect_files_from_dir(
+    src_dir: str,
+    dst_dir: str,
+) -> list[str]:
+    """Collect all file paths from a directory (for _copy_without_render directories).
+
+    :param src_dir: Source directory to collect files from.
+    :param dst_dir: Target directory (already rendered).
+    :return: List of output file paths.
+    """
+    files = []
+    for root, _, filenames in os.walk(src_dir):
+        for filename in filenames:
+            infile = os.path.normpath(os.path.join(root, filename))
+            rel_path = os.path.relpath(infile, src_dir)
+            outfile = os.path.normpath(os.path.join(dst_dir, rel_path))
+            files.append(outfile)
+    return files
+
+
 def generate_files(
     repo_dir: Path | str,
     context: dict[str, Any] | None = None,
@@ -332,7 +364,8 @@ def generate_files(
     skip_if_file_exists: bool = False,
     accept_hooks: bool = True,
     keep_project_on_failure: bool = False,
-) -> str:
+    preview: bool = False,
+) -> str | list[tuple[str, bool]]:
     """Render the templates and saves them to files.
 
     :param repo_dir: Project template input directory.
@@ -345,6 +378,8 @@ def generate_files(
     :param accept_hooks: Accept pre and post hooks if set to `True`.
     :param keep_project_on_failure: If `True` keep generated project directory even when
         generation fails
+    :param preview: If `True`, only preview files to be created without writing them.
+        Returns list of tuples (file_path, exists).
     """
     context = context or OrderedDict([])
 
@@ -357,7 +392,7 @@ def generate_files(
     try:
         project_dir: Path | str
         project_dir, output_directory_created = render_and_create_dir(
-            unrendered_dir, context, output_dir, env, overwrite_if_exists
+            unrendered_dir, context, output_dir, env, overwrite_if_exists, preview
         )
     except UndefinedError as err:
         msg = f"Unable to create project directory '{unrendered_dir}'"
@@ -377,10 +412,14 @@ def generate_files(
     # if rendering fails
     delete_project_on_failure = output_directory_created and not keep_project_on_failure
 
-    if accept_hooks:
+    # In preview mode, don't run hooks
+    if accept_hooks and not preview:
         run_hook_from_repo_dir(
             repo_dir, 'pre_gen_project', project_dir, context, delete_project_on_failure
         )
+
+    # List to collect preview files: list of (file_path, exists)
+    preview_files: list[tuple[str, bool]] = []
 
     with work_in(template_dir):
         env.loader = FileSystemLoader(['.', '../templates'])
@@ -409,12 +448,18 @@ def generate_files(
                 outdir = env.from_string(outdir).render(**context)
                 logger.debug('Copying dir %s to %s without rendering', indir, outdir)
 
-                # The outdir is not the root dir, it is the dir which marked as copy
-                # only in the config file. If the program hits this line, which means
-                # the overwrite_if_exists = True, and root dir exists
-                if os.path.isdir(outdir):
-                    shutil.rmtree(outdir)
-                shutil.copytree(indir, outdir)
+                if preview:
+                    # In preview mode, collect all files from the copy-only directory
+                    copy_files = _collect_files_from_dir(indir, outdir)
+                    for f in copy_files:
+                        preview_files.append((os.path.abspath(f), os.path.exists(f)))
+                else:
+                    # The outdir is not the root dir, it is the dir which marked as copy
+                    # only in the config file. If the program hits this line, which means
+                    # the overwrite_if_exists = True, and root dir exists
+                    if os.path.isdir(outdir):
+                        shutil.rmtree(outdir)
+                    shutil.copytree(indir, outdir)
 
             # We mutate ``dirs``, because we only want to go through these dirs
             # recursively
@@ -423,7 +468,7 @@ def generate_files(
                 unrendered_dir = os.path.join(project_dir, root, d)
                 try:
                     render_and_create_dir(
-                        unrendered_dir, context, output_dir, env, overwrite_if_exists
+                        unrendered_dir, context, output_dir, env, overwrite_if_exists, preview
                     )
                 except UndefinedError as err:
                     if delete_project_on_failure:
@@ -441,20 +486,31 @@ def generate_files(
                     logger.debug(
                         'Copying file %s to %s without rendering', infile, outfile
                     )
-                    shutil.copyfile(infile, outfile)
-                    shutil.copymode(infile, outfile)
+                    if preview:
+                        preview_files.append((os.path.abspath(outfile), os.path.exists(outfile)))
+                    else:
+                        shutil.copyfile(infile, outfile)
+                        shutil.copymode(infile, outfile)
                     continue
                 try:
-                    generate_file(
-                        project_dir, infile, context, env, skip_if_file_exists
-                    )
+                    if preview:
+                        outfile = generate_file(
+                            project_dir, infile, context, env, skip_if_file_exists, preview
+                        )
+                        if outfile is not None:
+                            preview_files.append((os.path.abspath(outfile), os.path.exists(outfile)))
+                    else:
+                        generate_file(
+                            project_dir, infile, context, env, skip_if_file_exists
+                        )
                 except UndefinedError as err:
                     if delete_project_on_failure:
                         rmtree(project_dir)
                     msg = f"Unable to create file '{infile}'"
                     raise UndefinedVariableInTemplate(msg, err, context) from err
 
-    if accept_hooks:
+    # In preview mode, don't run post hooks
+    if accept_hooks and not preview:
         run_hook_from_repo_dir(
             repo_dir,
             'post_gen_project',
@@ -462,5 +518,8 @@ def generate_files(
             context,
             delete_project_on_failure,
         )
+
+    if preview:
+        return preview_files
 
     return project_dir
