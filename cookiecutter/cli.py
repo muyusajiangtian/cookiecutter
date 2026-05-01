@@ -168,6 +168,11 @@ def list_installed_templates(
     is_flag=True,
     help='Do not delete project folder on failure',
 )
+@click.option(
+    '--preview',
+    is_flag=True,
+    help='Preview the files that would be created without actually writing them',
+)
 def main(
     template: str,
     extra_context: dict[str, Any],
@@ -186,6 +191,7 @@ def main(
     replay_file: str | None,
     list_installed: bool,
     keep_project_on_failure: bool,
+    preview: bool,
 ) -> None:
     """Create a project from a Cookiecutter project template (TEMPLATE).
 
@@ -216,7 +222,7 @@ def main(
         replay = replay_file
 
     try:
-        cookiecutter(
+        result = cookiecutter(
             template,
             checkout,
             no_input,
@@ -231,7 +237,13 @@ def main(
             skip_if_file_exists=skip_if_file_exists,
             accept_hooks=_accept_hooks,
             keep_project_on_failure=keep_project_on_failure,
+            preview=preview,
         )
+
+        if preview and isinstance(result, list):
+            for file_path, exists in result:
+                marker = '[已存在]' if exists else '*'
+                click.echo(f'{marker} {file_path}')
     except (
         ContextDecodingException,
         OutputDirExistsException,
